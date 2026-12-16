@@ -3871,6 +3871,11 @@ function grow() {
   keepDraft();
 }
 
+function revealLastLine() {
+  // Leave the bottom padding visible too, but never pull a mid-draft edit to the end.
+  if (input.selectionStart === input.value.length) input.scrollTop = input.scrollHeight;
+}
+
 // Shift+Enter inside a list: the next line starts with the next marker ("1. " -> "2. ", "- " -> "- "), and on an
 // item left empty it ends the list instead, as text editors do. Returns null outside a list.
 function continueList(text, at) {
@@ -3879,11 +3884,11 @@ function continueList(text, at) {
   const m = /^(\s*)(?:(\d{1,3})([.)])|([-*•]))( +)/.exec(text.slice(start, end));
   if (!m || at < start + m[0].length) return null;
   if (!text.slice(start + m[0].length, end).trim()) {
-    return { text: text.slice(0, start) + text.slice(start + m[0].length), at: start };
+    return { start, end: start + m[0].length, text: "" };
   }
   const marker = m[2] !== undefined ? `${Number(m[2]) + 1}${m[3]}` : m[4];
   const insert = `\n${m[1]}${marker}${m[5]}`;
-  return { text: text.slice(0, at) + insert + text.slice(at), at: at + insert.length };
+  return { start: at, end: at, text: insert };
 }
 
 function drawThumbs() {
@@ -6086,11 +6091,12 @@ if (desktop) document.documentElement.classList.add("desktop", desktop.platform 
 const composing = (event) => Boolean(event.isComposing || event.keyCode === 229);
 
 $("composer").addEventListener("submit", (event) => { event.preventDefault(); send(); });
-input.addEventListener("input", () => {
+input.addEventListener("input", (event) => {
   if (view.settingInput) return;
   window.freehandSuggestions?.editing();
   backlog.at = -1;
   grow();
+  if (event.inputType === "insertLineBreak") revealLastLine();
   suggest();
 });
 input.addEventListener("keydown", (event) => {
@@ -6125,11 +6131,13 @@ input.addEventListener("keydown", (event) => {
     const next = continueList(input.value, input.selectionStart);
     if (!next) return;
     event.preventDefault();
-    // Through the editing command, so Cmd+Z takes the marker back; setRangeText where that is not available.
-    input.setSelectionRange(0, input.value.length);
-    if (!document.execCommand("insertText", false, next.text)) input.setRangeText(next.text, 0, input.value.length);
-    input.setSelectionRange(next.at, next.at);
-    grow();
+    // Replacing the whole draft resets its scroll position. Edit just the marker, keeping native undo.
+    input.setSelectionRange(next.start, next.end);
+    if (!document.execCommand(next.text ? "insertText" : "delete", false, next.text)) {
+      input.setRangeText(next.text, next.start, next.end, "end");
+      grow();
+    }
+    revealLastLine();
   }
 });
 input.addEventListener("paste", (event) => {

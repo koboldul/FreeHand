@@ -83,6 +83,7 @@
   "author": "Microsoft Corporation",
   "overrides": {
     "minimatch@>=7 <11.0.1": "^11.0.10",
+    "semver@>=7 <7.8.6": "$semver",
     "tar@<=8.0.1": "^8.0.5"
   },
   "engines": {

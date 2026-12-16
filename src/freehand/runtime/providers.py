@@ -22,6 +22,7 @@ Standard library only, except the Anthropic provider, which imports the official
 from __future__ import annotations
 
 import base64
+import copy
 import hashlib
 import http.client
 import json
@@ -1524,6 +1525,7 @@ class Anthropic:
         try:
             with _SocketTracker(agent) as tracker:
                 _hook_httpx_sockets(client, tracker)
+                started = time.monotonic()  # generation time counts against the cache lifetime
                 with client.beta.messages.stream(**wire) as stream:
                     agent._response_started = True
                     agent._resp = stream
@@ -1564,20 +1566,40 @@ class Anthropic:
             agent._check_cancel()
             raise StreamInterrupted("the stream ended before message_stop (no stop_reason)")
         agent.request_ends = (agent.request_ends + [len(params["messages"])])[-3:]
-        u = data.get("usage") or {}
-        read, written = int(u.get("cache_read_input_tokens") or 0), int(u.get("cache_creation_input_tokens") or 0)
+        u = self.usage(data)
         stop = data.get("stop_reason")
+        agent._last_wire = None
+        if stop == "tool_use" and agent.cfg.get("cache_keepalive_s") and not agent._keepalive_off:
+            tokens = u["input_tokens_details"]
+            agent._last_cache_tokens = tokens["cached_tokens"] + tokens["cache_write_tokens"]
+            if agent._last_cache_tokens:
+                # The transcript can change after the call. A different prefix would pay for a new write.
+                agent._last_wire = copy.deepcopy(wire)
+                agent._cache_t0 = started
         details = {"reason": stop, **({"stop_details": data["stop_details"]} if data.get("stop_details") else {})}
         return {"output": data.get("content") or [], "model": data.get("model"), "stop_reason": stop,
                 "status": "incomplete" if stop in ("max_tokens", "model_context_window_exceeded") else "completed",
                 "incomplete_details": details if stop in ("max_tokens", "refusal", "model_context_window_exceeded")
                 else None,
                 "refusal": (data.get("stop_details") or {"type": "refusal"}) if stop == "refusal" else None,
-                "input_transformations": data.get("input_transformations"),
-                "usage": {"input_tokens": int(u.get("input_tokens") or 0) + read + written,
-                          "input_tokens_details": {"cached_tokens": read, "cache_write_tokens": written},
-                          "output_tokens": int(u.get("output_tokens") or 0),
-                          "output_tokens_details": {"reasoning_tokens": 0}}}
+                "input_transformations": data.get("input_transformations"), "usage": u}
+
+    @staticmethod
+    def usage(data: dict[str, Any]) -> dict[str, Any]:
+        u = data.get("usage") or {}
+        read, written = int(u.get("cache_read_input_tokens") or 0), int(u.get("cache_creation_input_tokens") or 0)
+        return {"input_tokens": int(u.get("input_tokens") or 0) + read + written,
+                "input_tokens_details": {"cached_tokens": read, "cache_write_tokens": written},
+                "output_tokens": int(u.get("output_tokens") or 0), "output_tokens_details": {"reasoning_tokens": 0}}
+
+    def keepalive(self, agent: Any, token: str, wire: dict[str, Any], tracker: _SocketTracker) -> dict[str, Any]:
+        # The zero-output Messages API is non-streaming. Never fall back to generating a reply.
+        url = str(agent.cfg.get("api_base") or self.api_base)
+        google = agent.cfg.get("auth") == "google"
+        with anthropic_client(token, url, timeout=min(response_timeout(agent), 30), google=google) as client:
+            _hook_httpx_sockets(client, tracker)
+            msg = client.beta.messages.create(**{**wire, "max_tokens": 0})
+            return self.usage(msg.to_dict())
 
     @staticmethod
     def relay(agent: Any, event: Any, kinds: dict[int, str]) -> None:

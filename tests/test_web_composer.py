@@ -27,6 +27,35 @@ def test_enter_steers_and_modified_enter_queues_without_breaking_ime_or_newlines
     page.eval("send = originalSend")
 
 
+@pytest.mark.parametrize(("prefix", "newline"), [("", "\n"), ("1. ", "\n2. ")])
+def test_shift_enter_keeps_the_last_line_of_a_wrapped_draft_in_view(page, prefix, newline):
+    draft = prefix + "A paragraph that wraps across many lines. " * 100
+    page.eval("input.focus()")
+    page.call("Input.insertText", {"text": draft})
+    page.eval("input.scrollTop = input.scrollHeight")
+    assert page.eval("input.scrollTop > 0")
+    ui.key(page, "Enter", modifiers=8)
+    assert page.eval("input.value") == draft + newline
+    assert page.eval("input.selectionStart === input.value.length")
+    assert page.eval("input.scrollHeight - input.clientHeight - input.scrollTop") <= 1
+    if prefix:
+        ui.key(page, "Enter", modifiers=8)  # End the list without losing the blank line.
+        assert page.eval("input.value") == draft + "\n"
+        assert page.eval("input.scrollHeight - input.clientHeight - input.scrollTop") <= 1
+
+
+def test_shift_enter_in_the_middle_of_a_long_list_keeps_the_edit_in_view(page):
+    before, after = "- item\n" * 40 + "- split", " here\n" + "- item\n" * 40
+    page.eval("input.focus()")
+    page.call("Input.insertText", {"text": before + after})
+    page.eval(f"input.setSelectionRange({len(before)}, {len(before)})")
+    top = page.eval("input.scrollTop = Math.round((input.scrollHeight - input.clientHeight) / 2)")
+    ui.key(page, "Enter", modifiers=8)
+    assert page.eval("input.value") == before + "\n- " + after
+    assert page.eval("input.selectionStart") == len(before) + 3
+    assert abs(page.eval("input.scrollTop") - top) <= 1
+
+
 def test_busy_composer_explains_both_intents_and_the_transport_fallback(page):
     page.eval("setState({busy:true,steer:true,project:null}); hint()")
     assert "Enter steers" in page.eval("$('hint').textContent")

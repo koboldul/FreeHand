@@ -743,13 +743,13 @@ def test_shift_enter_in_a_list_starts_the_next_item(tmp_path):
     script = fn + "\nconst cases = " + json.dumps(cases) + ";\nconsole.log(JSON.stringify(cases.map(([t, at]) => " \
         "continueList(t, at === null ? t.length : at))));"
     out = json.loads(subprocess.run(["node", "-e", script], capture_output=True, text=True, check=True).stdout)
-    assert out == [{"text": "1. buy milk\n2. ", "at": 15},
-                   {"text": "note\n  9) nine\n  10) ", "at": 21},
-                   {"text": "1. a\n", "at": 5},                       # an empty item ends the list
-                   {"text": "- item\n- ", "at": 9},
+    assert out == [{"start": 11, "end": 11, "text": "\n2. "},
+                   {"start": 14, "end": 14, "text": "\n  10) "},
+                   {"start": 5, "end": 8, "text": ""},                # an empty item ends the list
+                   {"start": 6, "end": 6, "text": "\n- "},
                    None,
-                   {"text": "1. a\n2. b", "at": 8},                   # the rest of the line moves to the new item
-                   None]                                               # inside the marker: a plain new line
+                   {"start": 4, "end": 4, "text": "\n2. "},          # the rest of the line moves to the new item
+                   None]                                            # inside the marker: a plain new line
 
 
 def test_a_reply_branches_into_a_new_chat_that_holds_the_conversation_up_to_it(project):

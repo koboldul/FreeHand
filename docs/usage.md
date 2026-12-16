@@ -351,6 +351,18 @@ is off when the working directory is your home directory.
 | `~/.freehand/snapshots/` | one repository per folder worked in, holding the snapshots of all its sessions |
 | `~/.freehand/models.json` | cached model list and context windows |
 
+## Long commands and the prompt cache
+
+While a command runs, Freehand can refresh the Anthropic prompt cache rather than pay to rewrite the conversation
+when its five-minute lifetime ends. By default it repeats the last cached request every 240 seconds from request
+start, with `max_tokens: 0`. It never generates a reply or sends refreshes while waiting for you.
+
+Each refresh is a paid request. Reported usage counts toward the session total and is logged as `cache_keepalive`
+in `log/journal.jsonl`. Freehand skips refreshes when prices are unknown or the cache has already expired, and
+stops refreshing that request on a miss or error. It also stops if the next read would use up the savings or exceed
+`max_cost_usd`. Set `cache_keepalive_s` to `0` or `null` to turn it off, or `cache_keepalive_max` to limit refreshes
+per command.
+
 ## Prices
 
 The cost shown to you and to the model comes from a built-in table of list prices
