@@ -79,10 +79,13 @@ Freehand remains responsible for bash execution, the transcript, and advancing t
 4. It returns the response and tool calls to Freehand, then aborts and deletes the temporary SDK session.
 
 SDK built-in tool discovery, repository hooks/instructions, memory, skills, infinite sessions, and autonomous
-continuations are disabled. Managed-policy fetching remains enabled. This first version refuses connections with
-organization/device-managed settings or unresolved policy rather than bypassing required approvals or sandboxing.
-Streaming text, reasoning summaries,
-usage, cancellation, and inline images are supported. Images must use inline data URLs, not remote URLs or paths.
+continuations are disabled. Managed-policy fetching remains enabled. SDK-managed model defaults and empty managed
+permission policies are supported. An empty permission policy is accepted only when both the effective settings
+and the SDK's retained, composed permission context contain no restrictions. Nonempty permission policies, other
+managed settings, and unresolved policy still stop the connection rather than bypassing required approvals or
+sandboxing. Freehand does not add approval prompts or change its bash executor for this connection.
+Streaming text, reasoning summaries, usage, cancellation, and inline images are supported. Images must use inline
+data URLs, not remote URLs or paths.
 
 The adapter preserves visible conversation and tool history, not provider-private opaque reasoning state. Copilot
 history uses the same editable message shape as Freehand's Chat Completions provider. The SDK's request serializer

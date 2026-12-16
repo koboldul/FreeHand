@@ -54,12 +54,44 @@ def history(items: list[dict]) -> list[dict]:
     return events
 
 
+def _unrestricted_permissions(context: Any, *, require_permissions: bool) -> bool:
+    if (not isinstance(context, dict) or context.get("failClosed") is not False
+            or context.keys() - {"failClosed", "permissions"}):
+        return False
+    flags = {"_defaultAskActive", "_mcpDefaultAskActive", "_customToolDefaultAskActive"}
+    permissions = context.get("permissions")
+    if permissions is None:
+        return not require_permissions
+    return (isinstance(permissions, dict)
+            and all(key in flags and value is False for key, value in permissions.items()))
+
+
+def _supported_policy(data: dict) -> bool:
+    managed = data.get("managedKeys", [])
+    if not isinstance(managed, list) or any(key not in ("model", "permissions") for key in managed):
+        return False
+    context = data.get("permissionsContext")
+    # Flattened settings can omit intersected allowlists; the retained context must also be unrestricted.
+    if context is not None and not _unrestricted_permissions(context, require_permissions="permissions" in managed):
+        return False
+    settings = data.get("settings")
+    if not managed:
+        return settings is None or (isinstance(settings, dict) and not settings)
+    if not isinstance(settings, dict) or set(settings) != set(managed):
+        return False
+    if "model" in settings and not isinstance(settings["model"], str):
+        return False
+    return ("permissions" not in settings
+            or (isinstance(settings["permissions"], dict) and not settings["permissions"] and context is not None))
+
+
 def check_policy(snapshot: Any) -> None:
     data = snapshot if isinstance(snapshot, dict) else snapshot.to_dict() if snapshot is not None else None
-    if (not data or data.get("failClosed", True) or data.get("managedKeys")
-            or data.get("bypassPermissionsDisabled") or data.get("policyHelperFailure")
-            or data.get("sandboxEnabledByUndeterminedPolicy")):
-        raise CopilotError("This Copilot connection has managed settings or unresolved policy. "
+    flags = ("bypassPermissionsDisabled", "sandboxEnabledByUndeterminedPolicy", "permissionsAllowIntersected")
+    if (not isinstance(data, dict) or data.get("failClosed") is not False
+            or any(data.get(key) is not None and data[key] is not False for key in flags)
+            or data.get("policyHelperFailure") is not None or not _supported_policy(data)):
+        raise CopilotError("This Copilot connection has unsupported managed settings or unresolved policy. "
                            "Freehand's external tool loop cannot enforce those controls; use an approved "
                            "Copilot client instead.", 403)
 

@@ -40,7 +40,9 @@ def test_pinned_sdk_still_has_the_device_code_api_the_adapter_uses(tmp_path):
     assert done.returncode == 0, done.stderr[-2000:]
 
 
-def test_native_sdk_preserves_prompt_tools_history_and_one_call_per_turn(tmp_path, monkeypatch):
+@pytest.mark.parametrize("empty_managed_permissions", [False, True])
+def test_native_sdk_preserves_prompt_tools_history_and_one_call_per_turn(tmp_path, monkeypatch,
+                                                                       empty_managed_permissions):
     runtime = os.environ.get("FREEHAND_TEST_COPILOT_RUNTIME")
     if not runtime:
         pytest.skip("Set FREEHAND_TEST_COPILOT_RUNTIME to a pre-downloaded Copilot runtime bundle")
@@ -58,6 +60,9 @@ def test_native_sdk_preserves_prompt_tools_history_and_one_call_per_turn(tmp_pat
     def options():
         params = original_options()
         params["github"] = {"capi": {"enabled": False}, "fetch_managed_settings": False}
+        if empty_managed_permissions:
+            params["policy"] = {"managed_settings": sdk_module.ManagedSettings(
+                permissions=sdk_module.ManagedSettingsPermissions())}
         params["inference"] = {"default_provider": "offline", "providers": [
             {"name": "offline", "type": "openai", "base_url": srv.url + "/v1", "wire_api": "completions"}]}
         params["working_directory"] = str(tmp_path)
@@ -69,9 +74,17 @@ def test_native_sdk_preserves_prompt_tools_history_and_one_call_per_turn(tmp_pat
         try:
             params = original_options()
             params.update(github={"fetch_managed_settings": False}, tools={"available_tools": []})
+            if empty_managed_permissions:
+                params["policy"] = {"managed_settings": sdk_module.ManagedSettings(
+                    permissions=sdk_module.ManagedSettingsPermissions())}
             params["execution"]["max_tool_turns"] = 0
             signin = await asyncio.wait_for(client.create_session(**params), 15)
             assert callable(signin.rpc.accounts.login.begin)
+            if empty_managed_permissions:
+                snapshot = await signin.rpc.managed_settings.get()
+                assert "permissions" in snapshot.managed_keys
+                assert snapshot.settings["permissions"] == {}
+                copilot_bridge.check_policy(snapshot)
             await client.delete_session(signin.session_id)
             request = {"model": "offline-model", "prompt": "Exact Freehand prompt.",
                        "items": [{"role": "user", "content": "Please inspect."}],

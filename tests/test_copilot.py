@@ -547,6 +547,73 @@ def test_tui_copilot_login_is_offered_without_changing_other_choices(monkeypatch
     assert picked == [(True, True)] and len(asked) == 3 and all("nothing was saved" in s for s in said[-2:])
 
 
+@pytest.fixture
+def unrestricted_managed_policy():
+    return {"failClosed": False, "managedKeys": ["model", "permissions"],
+            "settings": {"model": "auto", "permissions": {}},
+            "permissionsContext": {"failClosed": False, "permissions": {
+                "_defaultAskActive": False, "_mcpDefaultAskActive": False, "_customToolDefaultAskActive": False}}}
+
+
+@pytest.mark.parametrize("managed", [[], ["model"], ["permissions"], ["model", "permissions"]])
+def test_sdk_defaults_and_empty_managed_permissions_are_supported(managed, unrestricted_managed_policy):
+    snapshot = unrestricted_managed_policy
+    snapshot["managedKeys"] = managed
+    snapshot["settings"] = {key: snapshot["settings"][key] for key in managed}
+    if "permissions" not in managed:
+        snapshot["permissionsContext"] = {"failClosed": False}
+    copilot_bridge.check_policy(snapshot)
+
+
+@pytest.mark.parametrize("permissions", [
+    {"deny": ["Shell(git push *)"]}, {"ask": ["Shell(*)"]}, {"allow": []}, {"limitTo": []},
+    {"disableBypassPermissionsMode": "disable"}, {"defaultMode": "manual"}, {"futureRule": False},
+    None, False, []])
+def test_nonempty_or_malformed_permission_policies_fail_closed(permissions, unrestricted_managed_policy):
+    snapshot = unrestricted_managed_policy
+    snapshot["settings"]["permissions"] = permissions
+    with pytest.raises(copilot.CopilotError) as err:
+        copilot_bridge.check_policy(snapshot)
+    assert err.value.status == 403
+
+
+@pytest.mark.parametrize("managed, permissions", [
+    (["model", "permissions"], {"deny": ["Shell(*)"]}),
+    (["model", "permissions"], {"_limitToLists": []}),
+    (["model", "permissions"], {"_defaultAskActive": True}),
+    (["model", "permissions"], {"_mcpDefaultAskActive": True}),
+    (["model", "permissions"], {"_customToolDefaultAskActive": True}),
+    (["model", "permissions"], {"_defaultAskActive": 0}),
+    (["model", "permissions"], {"futureRule": False}),
+    (["model", "permissions"], None),
+    (["model"], {"deny": ["Shell(*)"]}),
+    ([], {"deny": ["Shell(*)"]})])
+def test_retained_permission_restrictions_fail_closed(managed, permissions, unrestricted_managed_policy):
+    snapshot = unrestricted_managed_policy
+    snapshot["managedKeys"] = managed
+    snapshot["settings"] = {key: snapshot["settings"][key] for key in managed}
+    snapshot["permissionsContext"]["permissions"] = permissions
+    with pytest.raises(copilot.CopilotError, match="unsupported managed settings"):
+        copilot_bridge.check_policy(snapshot)
+
+
+@pytest.mark.parametrize("override", [
+    {"permissionsContext": None},
+    {"permissionsContext": {"failClosed": False}},
+    {"permissionsContext": {"failClosed": 0, "permissions": {}}},
+    {"permissionsContext": {"failClosed": False, "permissions": {}, "futureRule": False}},
+    {"permissionsAllowIntersected": True}, {"permissionsAllowIntersected": 0},
+    {"bypassPermissionsDisabled": True}, {"sandboxEnabledByUndeterminedPolicy": True},
+    {"policyHelperFailure": {}}, {"failClosed": 0}, {"managedKeys": "model"}, {"managedKeys": []},
+    {"settings": {"model": None, "permissions": {}}},
+    {"settings": {"model": "auto", "permissions": {}, "sandbox": {}}}])
+def test_empty_permissions_do_not_hide_unsupported_policy(override, unrestricted_managed_policy):
+    snapshot = unrestricted_managed_policy
+    snapshot.update(override)
+    with pytest.raises(copilot.CopilotError, match="unsupported managed settings"):
+        copilot_bridge.check_policy(snapshot)
+
+
 @pytest.mark.parametrize("snapshot", [None, {}, {"failClosed": True},
     {"failClosed": False, "managedKeys": ["permissions"]},
     {"failClosed": False, "managedKeys": ["sandbox"]},
@@ -558,17 +625,21 @@ def test_organization_controls_fail_closed(snapshot):
 
 
 @pytest.mark.parametrize("limit_first", [False, True])
-def test_policy_change_during_inference_does_not_release_tool_calls(limit_first):
+def test_policy_change_during_inference_does_not_release_tool_calls(limit_first, unrestricted_managed_policy):
     async def run():
         turn = copilot_bridge.Turn(lambda msg: None)
+        turn.event({"type": "session.managed_settings_resolved", "data": unrestricted_managed_policy})
+        assert not turn.done.is_set()
         turn.event({"type": "assistant.turn_start"})
         turn.event({"type": "assistant.message", "data": {"toolRequests": [
             {"toolCallId": "c", "name": "bash", "arguments": {"command": "pwd"}}]}})
         turn.event({"type": "assistant.usage", "data": {"inputTokens": 2, "outputTokens": 1}})
         if limit_first:
             turn.event({"type": "session.error", "data": {"errorType": "max_tool_turns"}})
-        turn.event({"type": "session.managed_settings_resolved", "data": {
-            "failClosed": False, "managedKeys": ["permissions"]}})
+        restricted = copy.deepcopy(unrestricted_managed_policy)
+        restricted["settings"]["permissions"] = {"deny": ["Shell(*)"]}
+        restricted["permissionsContext"]["permissions"]["deny"] = ["Shell(*)"]
+        turn.event({"type": "session.managed_settings_resolved", "data": restricted})
         if not limit_first:
             turn.event({"type": "session.error", "data": {"errorType": "max_tool_turns"}})
         assert turn.done.is_set()
