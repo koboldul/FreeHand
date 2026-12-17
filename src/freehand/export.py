@@ -180,9 +180,9 @@ def stored_images(d: Path) -> list[Path]:
     return sorted(folder.iterdir()) if folder.is_dir() else []
 
 
-def store_image(d: Path, data: bytes) -> Path:
+def store_image(d: Path, data: bytes, *, create_parents: bool = True) -> Path:
     folder = d / "images"
-    folder.mkdir(parents=True, exist_ok=True)
+    folder.mkdir(parents=create_parents, exist_ok=True)
     ext = {"image/png": ".png", "image/jpeg": ".jpg", "image/gif": ".gif", "image/webp": ".webp"}.get(image_mime(data), ".bin")
     number = max((int(p.stem) for p in folder.iterdir() if p.stem.isdecimal()), default=0) + 1
     while True:

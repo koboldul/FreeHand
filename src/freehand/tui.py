@@ -65,6 +65,7 @@ SPIN = "◜◠◝◞◡◟"                                       # a pen going 
 REWIND = "\x00rewind"                                 # what read() returns for Esc Esc on an empty input
 HISTORY = "\x00history"                               # for Ctrl-R: search what was sent (self.left holds the input)
 MODEL = "\x00model"                                   # Alt-P: open the model picker
+QUIT = object()
 # what pasted text and images stand for in the input until it is sent: removed whole, never in part
 PLACEHOLDER = re.compile(r"\[Pasted text #\d+ \+\d+ lines\]|\[Image #\d+\]")
 # the thread's marks at the start of a log line: left out of what a drag copies
@@ -755,6 +756,8 @@ class InputArea:
         self.flash_text, self.flash_until = "", 0.0
         self.last_ctrl_c = 0.0
         self.last_esc = 0.0
+        self.external_editing = False
+        self.editor_rendered = False
         self.slam: meter.Slam | None = None
         self.bar_origin = (0, 12)                          # where the footer's bar is: (column, cells)
         self.bar_kind = "wide"                             # meter.KINDS
@@ -765,6 +768,7 @@ class InputArea:
                                full_screen=log is not None, refresh_interval=0.12, input=input, output=output,
                                mouse_support=Condition(lambda: log is not None and mouse_capture[0]),
                                editing_mode=EditingMode.VI if vim else EditingMode.EMACS)
+        self.app.after_render += self._after_render
         if log is not None:
             hold_screen(self.app)
 
@@ -786,7 +790,8 @@ class InputArea:
                 time.sleep(0.1)
 
     # ---- state ------------------------------------------------------------------------------------------------- #
-    def read(self, prefill: str = "") -> str:
+    def read(self, prefill: str = "") -> Any:
+        self.editor_rendered = False
         self.buffer.reset(Document(prefill, len(prefill)))
         self.menu_closed, self.help = False, False
         self._text_changed()
@@ -794,7 +799,22 @@ class InputArea:
             self.end_find()
         if self.log is not None:
             self.log.offset = 0                # back to the newest output
-        return self.app.run()
+        bridge = getattr(self.host, "bridge", None)
+        try:
+            return self.app.run(pre_run=lambda: bridge.read_started(self)) if bridge else self.app.run()
+        finally:
+            if bridge:
+                bridge.read_finished(self)
+
+    def _state_changed(self) -> None:
+        changed = getattr(self.host, "_qterm_changed", None)
+        if changed:
+            changed()
+
+    def _after_render(self, app: Application[Any]) -> None:
+        if not self.editor_rendered and not app.is_done:
+            self.editor_rendered = True
+            self._state_changed()
 
     @property
     def vim(self) -> bool:
@@ -813,6 +833,7 @@ class InputArea:
         self.find.reset()
         self.found = (0, 0)
         self.app.layout.focus(self.find)
+        self._state_changed()
 
     def _find_changed(self) -> None:
         if self.finding and self.log is not None:
@@ -832,6 +853,7 @@ class InputArea:
             self.app.layout.focus(self.buffer)
         except ValueError:                     # not on the screen (a test without one)
             pass
+        self._state_changed()
 
     def edit_in_editor(self) -> None:
         """Ctrl-G: the message in $VISUAL or $EDITOR, the cursor at its end where the editor takes a line; what is
@@ -872,8 +894,12 @@ class InputArea:
                     self.buffer.restore_document(Document(new, len(new)))
             finally:
                 os.unlink(path)
+                self.external_editing = False
+                self._state_changed()
                 self.app.renderer.clear()
                 self.app.invalidate()
+        self.external_editing = True
+        self._state_changed()
         self.app.create_background_task(edit())
 
     def play_slam(self, before: float, after: float, note: str = "", by_model: bool = True,
@@ -925,6 +951,7 @@ class InputArea:
         self.menu_closed = False
         self.help = False
         self.menu, self.menu_at = self._suggest(self.buffer.document.text_before_cursor), 0
+        self._state_changed()
 
     def _suggest(self, before: str) -> list[tuple[str, str, str]]:
         if before.startswith("/") and " " not in before and "\n" not in before:
@@ -1107,6 +1134,7 @@ class InputArea:
                 self.menu_closed = True
             elif self.help:
                 self.help = False
+                self._state_changed()
             elif self.host.busy:
                 self.host.interrupt()
             elif time.time() - self.last_esc < 1.0:      # Esc Esc: clear the input, or rewind
@@ -1143,7 +1171,7 @@ class InputArea:
             elif self.buffer.text:
                 self.clear_input()
             elif time.time() - self.last_ctrl_c < 1.5:
-                self.app.exit(exception=EOFError())
+                self.app.exit(result=QUIT)
             else:
                 self.last_ctrl_c = time.time()
                 self.flash("Press Ctrl-C again to quit", 1.5)
@@ -1157,12 +1185,13 @@ class InputArea:
                 self.last_ctrl_d = time.time()
                 self.flash("The model is working: Esc stops the turn; Ctrl-D again stops it and quits", 3.0)
             else:
-                self.app.exit(exception=EOFError())
+                self.app.exit(result=QUIT)
 
         @kb.add("?", filter=empty & typing & ~Condition(lambda: self.vim and not vi_insert()))
         def _(event: Any) -> None:
             self.help = not self.help
             self.help_page = 0
+            self._state_changed()
 
         @kb.add("up", filter=helping)
         def _(event: Any) -> None:

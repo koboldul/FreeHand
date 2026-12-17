@@ -23,12 +23,12 @@ def wait_until(cond, timeout=20.0, what="condition"):
 
 
 class Driver:
-    def __init__(self, session_dir, cwd, width=120):
+    def __init__(self, session_dir, cwd, width=120, **kwargs):
         self._pipe = create_pipe_input()
         self.inp = self._pipe.__enter__()
         self.buf = io.StringIO()
         self.app = ui.Interactive(session_dir, cwd, console=Console(file=self.buf, force_terminal=False, width=width),
-                                  pt_input=self.inp, pt_output=DummyOutput())
+                                  pt_input=self.inp, pt_output=DummyOutput(), **kwargs)
         self.rc = None
         self.thread = threading.Thread(target=self._run, daemon=True)
         self.thread.start()

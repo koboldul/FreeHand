@@ -34,6 +34,7 @@ import shutil
 import signal
 import socket
 import ssl
+import stat
 import subprocess
 import sys
 import threading
@@ -691,6 +692,10 @@ class SessionBusy(RuntimeError):
     """Another Freehand process is currently running a turn in this session directory."""
 
 
+class SessionVanished(OSError):
+    """An exact session's admitted directory no longer names the same filesystem object."""
+
+
 # ----------------------------------------------------------------------------------------------------------------- #
 def plan_signs(cfg: dict[str, Any]) -> bool:
     """Whether the ChatGPT sign-in signs this config's calls. Only OpenAI's own address gets it, and not when the
@@ -714,13 +719,15 @@ class Agent:
     # Session metadata can retain an older version after an upgrade.
     user_agent = f"freehand/{VERSION}"
 
-    def __init__(self, root: Path = H) -> None:
+    def __init__(self, root: Path = H, *, existing_root: os.stat_result | None = None) -> None:
         self.h = root
+        self._existing_root = existing_root
+        self.check_session_root()
         self.log_dir = root / "log"
         self.state_dir = root / ".state"
         self.out_dir = self.log_dir / "outputs"
         for d in (self.log_dir, self.state_dir, self.out_dir):
-            d.mkdir(parents=True, exist_ok=True)
+            d.mkdir(parents=existing_root is None, exist_ok=True)
         self.cfg: dict[str, Any] = dict(DEFAULT_CONFIG)
         self.prompt: str = ""
         self.items: list[dict[str, Any]] = []
@@ -775,12 +782,23 @@ class Agent:
             self.user = "the current user"
         self.provider: Any = _providers.get(None)
 
+    def check_session_root(self) -> None:
+        if self._existing_root is None:
+            return
+        try:
+            current = self.h.lstat()
+        except OSError as exc:
+            raise SessionVanished("The exact session directory is missing or changed.") from exc
+        if not stat.S_ISDIR(current.st_mode) or not os.path.samestat(current, self._existing_root):
+            raise SessionVanished("The exact session directory is missing or changed.")
+
     @property
     def tools(self) -> list[dict[str, Any]]:
         return tool_specs(self.user)
 
     # ---- files -------------------------------------------------------------------------------------------------- #
     def log(self, msg: str) -> None:
+        self.check_session_root()
         line = f"{time.strftime('%H:%M:%S')} {msg}"
         with open(self.log_dir / "harness.log", "a", encoding="utf-8") as f:
             f.write(line + "\n")
@@ -900,15 +918,19 @@ class Agent:
         self.observe("stream", event=kind, data=data)
 
     def journal(self, kind: str, **fields: Any) -> None:
+        self.check_session_root()
         rec = {"ts": round(now(), 3), "turn": self.meta["turn"], "kind": kind, **fields}
         with open(self.log_dir / "journal.jsonl", "a", encoding="utf-8") as f:
             f.write(json.dumps(rec, ensure_ascii=False) + "\n")
 
     def load_config(self) -> None:
+        self.check_session_root()
         p = self.h / "config.json"
         try:
             raw = p.read_bytes()
         except FileNotFoundError:
+            if self._existing_root is not None:
+                raise
             raw = write_json(p, DEFAULT_CONFIG)
         try:
             data = json.loads(raw.decode("utf-8"))
@@ -917,7 +939,12 @@ class Agent:
             _compaction.validate(data.get("compaction"))
             if "progress_updates" in data and type(data["progress_updates"]) is not bool:
                 raise ValueError("progress_updates must be true or false")
+            if (self._existing_root is not None
+                    and data.get("provider", _providers.RESPONSES) not in _providers.PROVIDERS):
+                raise ValueError("provider is not supported")
         except Exception as exc:  # noqa: BLE001
+            if self._existing_root is not None:
+                raise OSError("The exact session configuration is invalid.") from exc
             self.notes.append(f"[harness] config.json is not valid JSON ({exc}); the previous settings stay in effect.")
             return
         cfg = dict(DEFAULT_CONFIG)
@@ -928,15 +955,24 @@ class Agent:
         self.cfg = cfg
 
     def load_prompt(self) -> None:
+        self.check_session_root()
         p = self.h / "prompt.md"
         try:
             raw = p.read_bytes()
         except FileNotFoundError:
+            if self._existing_root is not None:
+                raise
             raw = b"You are a coding agent.\n"
             p.write_bytes(raw)
+        try:
+            text = raw.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            if self._existing_root is not None:
+                raise OSError("The exact session prompt is invalid.") from exc
+            raise
         # The prompt names the transcript by its real path, wherever this session lives, and an image in the words of
         # the API whose format transcript.json is in.
-        self.prompt = (raw.decode("utf-8").replace("{transcript_path}", str(self.h / "transcript.json"))
+        self.prompt = (text.replace("{transcript_path}", str(self.h / "transcript.json"))
                        .replace("{image_part}", self.provider.image_part))
         if self.cfg.get("progress_updates") is True:
             self.prompt += _progress.PROMPT
@@ -1014,6 +1050,7 @@ class Agent:
                 + "; nothing from that response was kept or run")
 
     def save_transcript(self, good: bool = True) -> None:
+        self.check_session_root()
         if hasattr(self, "provider"):
             self.items = _images.capture(self)
         self.meta["transcript_edit_pending"] = self.edited_pending
@@ -1087,14 +1124,25 @@ class Agent:
         return True
 
     def save_meta(self) -> None:
+        self.check_session_root()
         self.meta["elapsed_s"] = round(now() - self.meta["t0"], 1)
         write_json(self.state_dir / "meta.json", self.meta)
 
     def load_state(self) -> bool:
         """Resume after a restart. Returns True when a previous state existed."""
-        meta = read_json(self.state_dir / "meta.json", None)
+        self.check_session_root()
+        try:
+            meta = read_json(self.state_dir / "meta.json", None)
+        except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+            if self._existing_root is not None:
+                raise OSError("The exact session metadata is invalid.") from exc
+            raise
         if not meta:
+            if self._existing_root is not None and (self.h / "transcript.json").exists():
+                raise OSError("The exact session metadata is missing.")
             return False
+        if self._existing_root is not None and not isinstance(meta, dict):
+            raise OSError("The exact session metadata is invalid.")
         self.meta.update(meta)
         self.edited_pending = bool(self.meta.get("transcript_edit_pending"))
         p = self.h / "transcript.json"
@@ -1103,11 +1151,15 @@ class Agent:
             try:
                 self.items = json.loads(raw.decode("utf-8"))["items"]
                 self.transcript_sha = sha(raw)
-            except Exception:  # noqa: BLE001
+            except Exception as exc:  # noqa: BLE001
+                if self._existing_root is not None:
+                    raise OSError("The exact session transcript is invalid.") from exc
                 good = self.state_dir / "transcript.last_good.json"
                 self.items = json.loads(good.read_text(encoding="utf-8"))["items"]
                 self.transcript_sha = ""
             self.saved_len = len(self.items)
+        elif self._existing_root is not None:
+            raise OSError("The exact session transcript is missing.")
         return True
 
     # ---- model ------------------------------------------------------------------------------------------------------ #
@@ -1544,7 +1596,12 @@ class Agent:
         if timeout < 1 or timeout > 86400:
             return f"bash: timeout_s must be between 1 and 86400 seconds, got {timeout}; the command was not run"
         cwd = self.cfg.get("workdir") or "/app"
-        Path(cwd).mkdir(parents=True, exist_ok=True)
+        self.check_session_root()
+        directory = Path(cwd)
+        in_session = (self._existing_root is not None
+                      and (directory == self.h or self.h in directory.parents))
+        if directory != self.h or self._existing_root is None:
+            directory.mkdir(parents=not in_session, exist_ok=True)
         outfile = self.out_path(k)
         env = _shellenv.filter_env(dict(os.environ), self.cfg.get("shell_environment_policy"))
         env["FREEHAND_SESSION"] = str(self.h)
@@ -1685,10 +1742,11 @@ class Agent:
     @contextlib.contextmanager
     def _session_lock(self) -> Iterator[None]:
         """Advisory lock per session directory so two processes (e.g. CLI and Web) cannot corrupt one session."""
+        self.check_session_root()
         if fcntl is None:
             yield
             return
-        self.state_dir.mkdir(parents=True, exist_ok=True)
+        self.state_dir.mkdir(parents=self._existing_root is None, exist_ok=True)
         with open(self.state_dir / "session.lock", "a+") as f:
             try:
                 fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -1721,8 +1779,8 @@ class Agent:
         cost = f"${self.meta['cost_usd']:.2f}" if self.meta.get("cost_known", True) else "cost unknown"
         self.log(f"finished: {status} after {self.meta['turn']} turns, {cost}")
 
-    def start(self) -> bool:
-        """Load state, config and prompt. Returns whether an earlier run of this session was resumed."""
+    def load_initial_state(self) -> bool:
+        """Load a session without repairing or saving its conversation."""
         resumed = self.load_state()
         self.state_loaded = True
         self.load_config()
@@ -1734,6 +1792,11 @@ class Agent:
             self.provider.apply_window(self)
         self.load_prompt()
         self.meta["src_hash"] = src_hash(RUNTIME_DIR)   # the code running now is what is on disk
+        return resumed
+
+    def start(self) -> bool:
+        """Load state, config and prompt. Returns whether an earlier run of this session was resumed."""
+        resumed = self.load_initial_state()
         if resumed:
             self.repair_tool_pairs()
         return resumed

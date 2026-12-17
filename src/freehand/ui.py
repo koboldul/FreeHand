@@ -40,8 +40,8 @@ from rich.syntax import Syntax
 from rich.table import Table
 from rich.text import Text
 
-from freehand import (__version__, attachments, brand, cli, connections, export, hooks, inputs, meter, session,
-                      style, tui, usercommands)
+from freehand import (__version__, attachments, brand, cli, connections, export, hooks, inputs, meter, qterm_bridge,
+                      qterm_recovery, session, style, tui, usercommands)
 from freehand.runtime import auth, providers
 from freehand.runtime.agent import Agent, Cancelled, SessionBusy, image_part, plan_signs
 from freehand.snapshots import SnapshotConflict, SnapshotError, Snapshots
@@ -1276,8 +1276,17 @@ class Interactive:
 
     def __init__(self, session_dir: Path, cwd: Path, *, console: Console | None = None,
                  pt_input: Any = None, pt_output: Any = None, first: str | None = None,
-                 overrides: dict[str, Any] | None = None) -> None:
+                 overrides: dict[str, Any] | None = None, bridge: qterm_bridge.Bridge | None = None,
+                 lease: qterm_bridge.SessionLease | None = None, lease_sessions: bool = False,
+                 exact_initial: bool = False, recovery: qterm_recovery.Recovery | None = None) -> None:
         self.cwd = cwd
+        self.bridge = bridge
+        self.recovery = recovery
+        self.lease = lease
+        self.lease_sessions = lease_sessions
+        self.exact_initial = exact_initial
+        self.session_generation = recovery.generation if recovery and recovery.restored else 0
+        self.switching = False
         # --model, --effort and the rest as given to this process: /new and /fork keep them, as the first one had
         self.overrides = dict(overrides or {})
         self.hidden_steps = 0                            # of a resumed session, not drawn (ctrl+o draws them)
@@ -1332,20 +1341,225 @@ class Interactive:
             self.prefill = first
 
     def open(self, session_dir: Path) -> None:
-        self.dir = session_dir
-        self.agent = Agent(session_dir)
-        self.agent.log_to_stderr = False
-        self.agent.login_hint = "/login"           # a failed sign-in is fixed from here, without leaving
-        self.agent.observer = self.observe
-        self.agent.steerable = True                # someone types here: a message can steer a running response
-        hooks.attach(self.agent, session_dir, self.cwd)
-        self.resumed = bool(self.agent.start())
-        self.fresh = not self.resumed or not self.agent.items
-        self.renderer.workdir = Path(self.agent.cfg.get("workdir") or self.cwd)
-        self.renderer.server = urlparse_host(self.agent.cfg.get("api_base"))
-        self.snaps = Snapshots(session_dir, Path(self.agent.cfg.get("workdir") or self.cwd))
-        self.snap_warned = False
-        self._said, self._said_at = "", -1                # the reply being streamed, and the items before it
+        initial = not hasattr(self, "dir")
+        exact_open = initial and self.exact_initial
+        previous_dir = getattr(self, "dir", None)
+        next_lease = None
+        previous_lease = None
+        agent = None
+        committed = False
+        try:
+            if initial:
+                if self.session_generation == 0:
+                    self.session_generation = 1
+            elif not self.switching:
+                self.begin_switch()
+            if self.lease_sessions:
+                self._validate_session_target(session_dir)
+            if self.lease_sessions and (self.lease is None or self.lease.directory != session_dir.resolve()):
+                next_lease = qterm_bridge.SessionLease(session_dir)
+            startup_lock = (qterm_bridge.locked_session(session_dir) if self.lease_sessions
+                            else contextlib.nullcontext())
+            with startup_lock:
+                opening_lease = next_lease or self.lease
+                if exact_open:
+                    root_stat, _ = self._validate_exact_open(session_dir, opening_lease)
+                    agent = Agent(session_dir, existing_root=root_stat)
+                else:
+                    agent = Agent(session_dir)
+                agent.log_to_stderr = False
+                agent.login_hint = "/login"
+                agent.observer = self.observe
+                agent.steerable = True
+                if exact_open:
+                    resumed = bool(agent.load_initial_state())
+                    _, verified_workdir = self._validate_exact_open(session_dir, opening_lease, agent)
+                else:
+                    hooks.attach(agent, session_dir, self.cwd)
+                    resumed = bool(agent.start())
+                workdir = Path(agent.cfg.get("workdir") or self.cwd)
+                snaps = (Snapshots(session_dir, workdir, session_guard=agent.check_session_root) if exact_open
+                         else Snapshots(session_dir, workdir))
+                try:
+                    server = urlparse_host(agent.cfg.get("api_base"))
+                except ValueError as exc:
+                    raise OSError("session has an invalid server address") from exc
+                restored_checked = False
+                if exact_open:
+                    sid, saved_cwd = session_dir.name, str(verified_workdir)
+                    if self.recovery is not None and self.recovery.restored:
+                        self.recovery.initial(self.session_generation, sid, saved_cwd)
+                        restored_checked = True
+                    agent.check_session_root()
+                    hooks.attach(agent, session_dir, self.cwd)
+                    if resumed:
+                        agent.repair_tool_pairs()
+                if self.recovery is not None:
+                    if not exact_open:
+                        sid, saved_cwd = self._recovery_identity(session_dir, agent)
+                    if initial:
+                        if not restored_checked and not self.recovery.initial(self.session_generation, sid, saved_cwd):
+                            print("Qterm automatic recovery is unavailable; the terminal remains usable.",
+                                  file=sys.stderr)
+                    else:
+                        self.recovery.stable(self.session_generation, sid, saved_cwd)
+            self.dir, self.agent, self.resumed = session_dir, agent, resumed
+            committed = True
+            if next_lease is not None:
+                previous_lease, self.lease = self.lease, next_lease
+                next_lease = None
+            if not initial and self.recovery is not None:
+                self.recovery.committed(self.session_generation)
+            self.fresh = not resumed or not agent.items
+            self.renderer.workdir = workdir
+            self.renderer.server = server
+            self.snaps = snaps
+            self.snap_warned = False
+            self._said, self._said_at = "", -1
+            self.switching = False
+            if self.bridge is not None:
+                self.bridge.bind(self, self.session_generation)
+        except BaseException:
+            adopted = (agent is not None and (committed or getattr(self, "agent", None) is agent
+                       or (session_dir is not previous_dir and getattr(self, "dir", None) is session_dir)))
+            if adopted:
+                self.dir, self.agent, self.resumed = session_dir, agent, resumed
+                with contextlib.suppress(BaseException):
+                    self.fresh = not resumed or not agent.items
+                    self.renderer.workdir, self.renderer.server = workdir, server
+                    self.snaps, self.snap_warned = snaps, False
+                    self._said, self._said_at = "", -1
+                    if not initial and workdir.is_dir():
+                        self.cwd = workdir
+                        if self.prompt is not None:
+                            self.prompt.files = inputs.FileIndex(workdir)
+                            history = self.prompt.buffer.history
+                            if isinstance(history, inputs.ProjectHistory):
+                                history.cwd = str(workdir)
+                if next_lease is not None and self.lease is not next_lease:
+                    previous_lease, self.lease = self.lease, next_lease
+                next_lease = None
+                if not initial and self.recovery is not None:
+                    with contextlib.suppress(BaseException):
+                        self.recovery.committed(self.session_generation)
+                self.switching = False
+                if self.bridge is not None:
+                    with contextlib.suppress(BaseException):
+                        self.bridge.bind(self, self.session_generation)
+                with contextlib.suppress(BaseException):
+                    self.say("The session changed before an error interrupted its setup.", "warn")
+            elif not initial:
+                self.cancel_switch()
+            raise
+        finally:
+            for lease in (next_lease, previous_lease):
+                if lease is None or lease is self.lease:
+                    continue
+                try:
+                    lease.close()
+                except BaseException:
+                    with contextlib.suppress(BaseException):
+                        print("Could not release a session lease.", file=sys.stderr)
+
+    @staticmethod
+    def _validate_session_target(directory: Path) -> None:
+        root = session.sessions_dir()
+        try:
+            if (not session.SESSION_ID.fullmatch(directory.name) or directory.absolute().parent != root.absolute()
+                    or root.resolve(strict=True) != session.effective_home().resolve(strict=True) / "sessions"
+                    or directory.resolve(strict=True).parent != root.resolve(strict=True)
+                    or directory.resolve(strict=True).name != directory.name):
+                raise OSError("session identity is malformed or outside the Freehand home")
+        except (ValueError, RuntimeError) as exc:
+            raise OSError("session identity is malformed or outside the Freehand home") from exc
+
+    def _validate_exact_open(self, directory: Path, lease: qterm_bridge.SessionLease | None,
+                             agent: Agent | None = None) -> tuple[os.stat_result, Path]:
+        if lease is None or not lease.valid():
+            raise OSError("exact session changed while opening")
+        found = session.exact(directory.name, self.cwd)
+        if found is None or found[0] != directory.resolve(strict=True):
+            raise OSError("exact session changed while opening")
+        if agent is not None:
+            configured = agent.cfg.get("workdir")
+            if not isinstance(configured, str) or Path(configured).resolve(strict=True) != found[1]:
+                raise OSError("exact session workdir changed while opening")
+        if self.recovery is not None:
+            self.recovery.check_restored()
+        return lease.directory_stat, found[1]
+
+    @staticmethod
+    def _recovery_identity(directory: Path, agent: Agent) -> tuple[str, str]:
+        try:
+            found = session.exact(directory.name, validate_history=False)
+            configured = agent.cfg.get("workdir")
+            if (found is not None and found[0] == directory.resolve(strict=True) and isinstance(configured, str)
+                    and Path(configured).resolve(strict=True) == found[1]):
+                return directory.name, str(found[1])
+        except (OSError, RuntimeError, ValueError):
+            pass
+        return "", ""
+
+    def begin_switch(self) -> None:
+        if self.switching:
+            return
+        generation = self.session_generation + 1
+        if self.recovery is not None:
+            try:
+                self.recovery.switching(generation)
+            except OSError:
+                if self.bridge is not None:
+                    self.bridge.recovery_changed()
+                raise
+        self.session_generation = generation
+        self.switching = True
+        if self.bridge is not None:
+            self.bridge.switching(self.session_generation)
+
+    def cancel_switch(self) -> None:
+        if not self.switching:
+            return
+        failed = False
+        if self.recovery is not None:
+            try:
+                self.recovery.abort(self.session_generation)
+            except BaseException:
+                failed = True
+        self.switching = False
+        if self.bridge is not None:
+            try:
+                self.bridge.bind(self, self.session_generation)
+            except BaseException:
+                failed = True
+        if failed:
+            message = "Qterm recovery could not settle the previous session; restore remains suspended."
+            with contextlib.suppress(BaseException):
+                self.say(message, "err")
+            with contextlib.suppress(BaseException):
+                print(message, file=sys.stderr)
+
+    def deliberate_exit(self) -> bool:
+        if self.recovery is not None:
+            try:
+                self.recovery.ended(self.session_generation)
+            except OSError as exc:
+                if self.bridge is not None:
+                    self.bridge.recovery_changed()
+                self.say(str(exc), "err")
+                print(str(exc), file=sys.stderr)
+                return False
+        if self.bridge is not None:
+            self.bridge.ended()
+        return True
+
+    def close_lease(self) -> None:
+        if self.lease is not None:
+            self.lease.close()
+            self.lease = None
+
+    def _qterm_changed(self) -> None:
+        if self.bridge is not None:
+            self.bridge.changed()
 
     def observe(self, kind: str, data: dict[str, Any]) -> None:
         if kind == "delivered":
@@ -1483,6 +1697,7 @@ class Interactive:
     def interrupt(self) -> None:
         if self.busy:
             self.stopping = True
+            self._qterm_changed()
             self.refresh()
             self.agent.cancel()
 
@@ -1703,6 +1918,8 @@ class Interactive:
 
     def loop(self, patch_stdout: Any) -> int:
         assert self.prompt is not None
+        deliberate = False
+        result = 0
         # inline, output from the working thread appears above the input; on the full screen it goes to the log
         with patch_stdout(raw=True) if self.log is None else contextlib.nullcontext():
             while True:
@@ -1721,6 +1938,13 @@ class Interactive:
                     continue
                 except EOFError:                        # (while the model works the input asked first, in a flash)
                     break
+                if text is tui.QUIT:
+                    deliberate = True
+                    break
+                if text is qterm_bridge.SUBMIT:
+                    if self.bridge is not None:
+                        self.bridge.dispatch(self)
+                    continue
                 if text == tui.REWIND:
                     self.rewind()
                     continue
@@ -1735,18 +1959,29 @@ class Interactive:
                     continue
                 try:
                     if self.handle(text) == "quit":
+                        deliberate = True
                         break
                 except KeyboardInterrupt:
                     continue
             if self.busy:
                 self.interrupt()
-                if self.worker:
-                    self.worker.join(30)
+            if self.worker and self.worker.is_alive():
+                self.worker.join(30)
             self.wait_stage(cut=True)
             self.release()
+            if deliberate:
+                stopped = not self.busy and not self.stopping and (not self.worker or not self.worker.is_alive())
+                saved = stopped and (not self._last_snap or self._last_snap.wait(30))
+                if not stopped or not saved:
+                    message = "Qterm recovery exit was not recorded because session work did not finish."
+                    self.say(message, "err")
+                    print(message, file=sys.stderr)
+                    result = 1
+                elif not self.deliberate_exit():
+                    result = 1
         if self.log is None:
             self.renderer.notice("Session saved · freehand -c resumes it here")
-        return 0
+        return result
 
     def compose(self, text: str) -> tuple[str, list[tuple[str, bytes]], list[str], list[str]]:
         """What the model receives: pasted text expanded, `[Image #n]` and named image files attached. Returns
@@ -1777,6 +2012,13 @@ class Interactive:
         return text, images, labels, problems
 
     def handle(self, text: str) -> str | None:
+        try:
+            return self._handle(text)
+        except OSError as exc:
+            self.say(str(exc), "err")
+            return None
+
+    def _handle(self, text: str) -> str | None:
         stripped = text.strip()
         literal = bool(text[:1].isspace())
         if not literal and stripped.startswith("!"):
@@ -1893,8 +2135,10 @@ class Interactive:
         return {**COMMANDS, **mine}
 
     def start_turn(self, text: str, images: list[tuple[str, bytes]] | None = None) -> None:
+        self.agent.check_session_root()
         self.agent.reset_cancel()
         self.busy, self.stopping, self.quit_requested = True, False, False
+        self._qterm_changed()
         self.turns_started += 1
         self.turn_t0 = time.time()
         self.renderer.stream_chars = 0
@@ -1914,16 +2158,25 @@ class Interactive:
                     message = "\n\n".join(leftovers) if leftovers else None
                     if message:
                         self.renderer.user(message)
+            except (OSError, SessionBusy) as exc:
+                self.agent.tools_gate = None
+                self.say(str(exc), "err")
             finally:
                 with self.queue_lock:
                     self.return_pending()
                     self.stopping = False
                     self.renderer.close_line()
                     self.busy = False
+                self._qterm_changed()
                 self.refresh()
 
         self.worker = threading.Thread(target=work, name="freehand-turn", daemon=True)
-        self.worker.start()
+        try:
+            self.worker.start()
+        except Exception:
+            self.busy = False
+            self._qterm_changed()
+            raise
 
     def return_pending(self) -> None:
         """A failed or stopped turn must leave no invisible messages for the next request."""
@@ -1989,6 +2242,7 @@ class Interactive:
 
     def send(self, text: str, images: list[tuple[str, bytes]] | None = None) -> bool:
         """Run one turn (in the working thread). Returns False when the turn was interrupted or failed."""
+        self.agent.check_session_root()
         self.agent.sync()                    # turns run meanwhile by another Freehand on this session come first
         asked, at, sent = text, len(self.agent.items), time.time()
 
@@ -2003,7 +2257,7 @@ class Interactive:
         self.agent.tools_gate = ready
         parts = []
         for _, data in images or []:
-            export.store_image(self.dir, data)
+            export.store_image(self.dir, data, create_parents=False)
             parts.append(image_part(data))
         if self.fresh:
             text = session.context_block(self.cwd, project=self.trusted()) + text
@@ -2139,7 +2393,8 @@ class Interactive:
             return []
 
     def save_messages(self, records: list[dict[str, Any]]) -> None:
-        session._atomic_write_json(self.dir / "messages.json", records)
+        self.agent.check_session_root()
+        session._atomic_write_json(self.dir / "messages.json", records, create_parent=False)
 
     def cut_point(self, record: dict[str, Any] | None, text: str, nth: int) -> int | None:
         """Where the transcript goes back to: before the message's item (and any notes sent with it). None when the
@@ -2558,7 +2813,17 @@ class Interactive:
                 grid.add_row(s["name"], s["description"])
             self.renderer.info(grid if found else Text("No skills: `freehand skills` says where they go.", style="dim"))
         elif cmd == "/new":
-            self.open(session.create(self.cwd, interactive=True, overrides={**self.overrides, **self.permissions()}))
+            created = None
+            try:
+                self.begin_switch()
+                created = session.create(self.cwd, interactive=True,
+                                         overrides={**self.overrides, **self.permissions()})
+                self.open(created)
+            except BaseException:
+                self.cancel_switch()
+                if created is not None and self.dir != created:
+                    discard(created)
+                raise
             self.forget_inputs()
             self.start_over()
             self.say(f"New session {self.dir.name}", "dim")
@@ -2774,10 +3039,18 @@ class Interactive:
         d = session.create(self.cwd, interactive=True, overrides=self.permissions())
         cfg = json.loads((d / "config.json").read_text(encoding="utf-8"))
         usable = session.credentials_problem(cfg) is None
-        discard(before if usable else d)
         if usable:
-            self.open(d)
+            try:
+                self.begin_switch()
+                self.open(d)
+            except BaseException:
+                self.cancel_switch()
+                discard(d)
+                raise
+            discard(before)
             self.say(f"This session now uses {cfg.get('model')} ({cfg.get('provider')}).", "dim")
+        else:
+            discard(d)
         return usable
 
     def logout(self) -> None:
@@ -2967,11 +3240,19 @@ class Interactive:
             self.say("Nothing to fork yet: send a message first.", "dim")
             return
         before = self.dir.name
-        d = session.fork(self.dir, items=list(self.agent.items), messages=self.messages())
-        self.open(d)
+        created = None
+        try:
+            self.begin_switch()
+            created = session.fork(self.dir, items=list(self.agent.items), messages=self.messages())
+            self.open(created)
+        except BaseException:
+            self.cancel_switch()
+            if created is not None and self.dir != created:
+                discard(created)
+            raise
         self.forget_inputs()
         self.start_over()
-        self.say(f"Forked into {d.name}; the conversation goes on here. {before} is kept as it was: "
+        self.say(f"Forked into {self.dir.name}; the conversation goes on here. {before} is kept as it was: "
                  f"/resume or freehand --resume {before}.", "dim")
 
     def resume(self) -> None:

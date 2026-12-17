@@ -630,7 +630,8 @@ def run_print(task: str, cwd: Path, overrides: dict[str, Any], as_json: bool = F
     return rc
 
 
-VALUE_OPTIONS = {"-p", "--print", "--model", "--effort", "--provider", "--api-base", "--api-key-env"}
+VALUE_OPTIONS = {"-p", "--print", "--model", "--effort", "--provider", "--api-base", "--api-key-env",
+                 "--resume-exact", "--qterm-expect", "--qterm-resume-state"}
 
 
 def first_message(argv: list[str], commands: set[str]) -> tuple[list[str], str | None]:
@@ -686,30 +687,117 @@ def pick_session(cwd: Path, wanted: str | None, latest: bool) -> Path | None:
     return found[pick]["path"] if pick is not None else None
 
 
+def qterm_fresh_profile(args: argparse.Namespace) -> bool:
+    return bool(os.environ.get("QTERM") == "1" and args.provider == "openai-chat" and args.api_base
+                and not args.session_model and args.resume_exact is None and not args.cont and args.resume is None
+                and not args.fork and args.task is None and args.first is None)
+
+
+def qterm_profile_model(cwd: Path, overrides: dict[str, Any]) -> bool:
+    from freehand import connections, session
+    settings = session.load_settings()
+    current = session.new_config(cwd, interactive=True, overrides=overrides)
+    model = settings.get("model")
+    if isinstance(model, str) and model.strip() and connections.identity(current) == connections.identity(settings):
+        return True
+    try:
+        selected = input("Model for this connection (blank cancels): ").strip()
+    except (EOFError, KeyboardInterrupt):
+        selected = ""
+    if not selected:
+        print("No model selected; session not created.", file=sys.stderr)
+        return False
+    overrides["model"] = selected
+    return True
+
+
 def run_interactive(cwd: Path, args: argparse.Namespace, overrides: dict[str, Any]) -> int:
     if not sys.stdin.isatty():
         print("The interactive session needs a terminal; use `freehand -p \"<task>\"` for scripts.", file=sys.stderr)
         return 2
-    from freehand import session, ui
-    d = pick_session(cwd, args.resume or None, args.cont) if (args.cont or args.resume is not None) else None
-    resumed = d is not None
-    if d is not None and getattr(args, "fork", False):   # --fork: go on in a copy; the session picked stays as it was
-        before = d.name
-        d = session.fork(d)
-        print(f"Forked {before} into {d.name}.", file=sys.stderr)
-    if d is None:
-        if session.trust(cwd) is None and ask_trust(cwd) is None:
-            return 0
-        d = session.create(cwd, interactive=True, overrides=overrides)
-    app = ui.Interactive(d, cwd, first=getattr(args, "first", None), overrides=overrides)
-    if resumed:
-        bound = [k for k in ("provider", "api_base", "api_key_env") if k in overrides]
-        if bound:                                    # the transcript is in the session's provider format
-            print(f"Ignored for a resumed session: {', '.join('--' + k.replace('_', '-') for k in bound)}.", file=sys.stderr)
-        for key, value in overrides.items():         # model and effort apply to it, without becoming defaults
-            if key not in bound:
-                app.agent.cfg[key] = value
-    return app.run()
+    from freehand import qterm_bridge, qterm_recovery, session, ui
+    expected_value = getattr(args, "qterm_expect", None)
+    recovery = None
+    if expected_value is not None:
+        try:
+            expected = qterm_recovery.decode_expect(expected_value)
+            if expected["sessionid"] != args.resume_exact or expected["cwd"] != str(cwd.resolve(strict=True)):
+                raise qterm_recovery.RecoveryError("recovery expectation does not match the requested session")
+            recovery = qterm_recovery.Recovery.restore(expected)
+        except (OSError, ValueError):
+            print("The expected Qterm recovery identity is invalid, changed, or already live.", file=sys.stderr)
+            return 2
+    elif qterm_bridge.in_qterm():
+        try:
+            recovery = qterm_recovery.Recovery.new()
+        except (OSError, ValueError):
+            print("Qterm automatic recovery is unavailable; the terminal remains usable.", file=sys.stderr)
+    bridge = qterm_bridge.Bridge.start(cwd, recovery)
+    lease = None
+    try:
+        exact_id = getattr(args, "resume_exact", None)
+        if exact_id is not None:
+            found = session.exact(exact_id, cwd)
+            if found is None:
+                print("The exact session is missing, invalid, or belongs to another directory.", file=sys.stderr)
+                return 2
+            d = found[0]
+            if not qterm_bridge.session_available(d):
+                print("The exact session is busy or cannot be locked.", file=sys.stderr)
+                return 2
+        else:
+            d = pick_session(cwd, args.resume or None, args.cont) if (args.cont or args.resume is not None) else None
+        resumed = d is not None
+        if d is not None and getattr(args, "fork", False):
+            before = d.name
+            d = session.fork(d)
+            print(f"Forked {before} into {d.name}.", file=sys.stderr)
+        if d is None:
+            if qterm_fresh_profile(args) and not qterm_profile_model(cwd, overrides):
+                return 0
+            if session.trust(cwd) is None and ask_trust(cwd) is None:
+                return 0
+            d = session.create(cwd, interactive=True, overrides=overrides)
+        lease_sessions = exact_id is not None or qterm_bridge.in_qterm()
+        if lease_sessions:
+            try:
+                lease = qterm_bridge.SessionLease(d)
+            except OSError as exc:
+                print(str(exc), file=sys.stderr)
+                return 2
+        if exact_id is not None and (session.exact(exact_id, cwd) is None
+                                     or not qterm_bridge.session_available(d)):
+            print("The exact session changed or became busy.", file=sys.stderr)
+            return 2
+        try:
+            app = ui.Interactive(d, cwd, first=getattr(args, "first", None), overrides=overrides, bridge=bridge,
+                                 lease=lease, lease_sessions=lease_sessions, exact_initial=exact_id is not None,
+                                 recovery=recovery)
+        except OSError:
+            if not lease_sessions:
+                raise
+            print("The session cannot be opened safely.", file=sys.stderr)
+            return 2
+        lease = None
+        if resumed:
+            bound = [k for k in ("provider", "api_base", "api_key_env") if k in overrides]
+            if bound:
+                print(f"Ignored for a resumed session: {', '.join('--' + k.replace('_', '-') for k in bound)}.",
+                      file=sys.stderr)
+            for key, value in overrides.items():
+                if key not in bound:
+                    app.agent.cfg[key] = value
+        try:
+            return app.run()
+        finally:
+            app.close_lease()
+    finally:
+        if lease is not None:
+            lease.close()
+        if bridge is not None:
+            bridge.close()
+        if recovery is not None:
+            recovery.close()
 
 
 def cmd_sessions(args: argparse.Namespace) -> int:
@@ -1194,6 +1282,30 @@ def cmd_update(args: argparse.Namespace) -> int:
 
 def main(argv: list[str] | None = None) -> int:
     raw = sys.argv[1:] if argv is None else list(argv)
+    if "--qterm-capabilities" in raw:
+        if raw != ["--qterm-capabilities"]:
+            print("--qterm-capabilities cannot be combined with other arguments.", file=sys.stderr)
+            return 2
+        print(json.dumps({"protocol": 1, "resumeexact": True, "nativebridge": True, "idlesubmit": True,
+                          "recovery": True},
+                         separators=(",", ":")))
+        return 0
+    if any(arg == "--qterm-resume-state" or arg.startswith("--qterm-resume-state=") for arg in raw):
+        if len(raw) == 2 and raw[0] == "--qterm-resume-state":
+            lineageid = raw[1]
+        elif len(raw) == 1 and raw[0].startswith("--qterm-resume-state="):
+            lineageid = raw[0].partition("=")[2]
+        else:
+            print("--qterm-resume-state cannot be combined with other arguments.", file=sys.stderr)
+            return 2
+        from freehand import qterm_recovery
+        try:
+            state = qterm_recovery.query(lineageid)
+        except (OSError, ValueError):
+            print("The Qterm recovery record is missing, invalid, or unsafe.", file=sys.stderr)
+            return 2
+        print(json.dumps(state, separators=(",", ":"), ensure_ascii=True))
+        return 0
     if sys.platform == "win32" and not any(a in ("-h", "--help", "--version") for a in raw):
         print(
             "Freehand does not run natively on Windows yet (it requires POSIX bash).\n"
@@ -1207,6 +1319,9 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="freehand", description="An agent harness that leaves the decisions to the model. "
                                      "Run without a command for an interactive session in the current directory.")
     parser.add_argument("--version", action="version", version=f"freehand {__version__}")
+    parser.add_argument("--qterm-capabilities", action="store_true", help="print the offline Qterm bridge capabilities")
+    parser.add_argument("--qterm-resume-state", metavar="LINEAGE", help="query a Qterm recovery lineage offline")
+    parser.add_argument("--qterm-expect", metavar="VALUE", help=argparse.SUPPRESS)
     parser.add_argument("-p", "--print", dest="task", metavar="TASK", help="run TASK without the interactive UI; "
                         "activity goes to stderr, the final summary to stdout. `-p -` reads TASK from standard input")
     parser.add_argument("--json", action="store_true", help="with -p: print one JSON event per line on stdout "
@@ -1215,6 +1330,8 @@ def main(argv: list[str] | None = None) -> int:
                         help="continue the most recent session in this directory (with -p: TASK is its next message)")
     parser.add_argument("--resume", nargs="?", const="", metavar="SESSION",
                         help="resume a session by ID (prefix), or pick one from this directory")
+    parser.add_argument("--resume-exact", metavar="FULL_ID",
+                        help="interactively resume exactly this session in its saved working directory")
     parser.add_argument("--fork", "--fork-session", dest="fork", action="store_true",
                         help="with --resume or -c: go on in a copy of the session, leaving it as it was")
     parser.add_argument("--model", dest="session_model", help="model for this session")
@@ -1338,6 +1455,16 @@ def main(argv: list[str] | None = None) -> int:
     rest, first = first_message(sys.argv[1:] if argv is None else list(argv), commands)
     args = parse(parser, rest)
     args.first = first
+    exact_count = sum(arg == "--resume-exact" or arg.startswith("--resume-exact=") for arg in raw)
+    expect_count = sum(arg == "--qterm-expect" or arg.startswith("--qterm-expect=") for arg in raw)
+    if args.qterm_expect is not None and (args.resume_exact is None or expect_count != 1):
+        print("--qterm-expect requires one --resume-exact selection.", file=sys.stderr)
+        return 2
+    if args.resume_exact is not None and (args.cont or args.resume is not None or args.fork or args.task is not None
+                                          or args.json or args.command or first is not None or exact_count != 1):
+        print("--resume-exact cannot be combined with another session selection, print, command, or message.",
+              file=sys.stderr)
+        return 2
     if first is not None and args.task is not None:
         parser.error(f"give the task once: after -p, or as {first!r} without -p")
     from freehand import session
@@ -1353,11 +1480,12 @@ def main(argv: list[str] | None = None) -> int:
     overrides = {k: v for k, v in (("model", args.session_model), ("reasoning_effort", args.session_effort),
                                     ("provider", args.provider), ("api_base", args.api_base),
                                     ("api_key_env", args.api_key_env)) if v}
-    if args.provider == "openai-chat" and not (args.api_base and args.session_model):
+    if (args.provider == "openai-chat" and not (args.api_base and args.session_model)
+            and args.resume_exact is None and not qterm_fresh_profile(args)):
         print("--provider openai-chat needs --api-base and --model (for example --api-base https://openrouter.ai/api/v1 "
               "--model <model id> --api-key-env OPENROUTER_API_KEY).", file=sys.stderr)
         return 2
-    if args.session_effort and not (args.cont or args.resume is not None):
+    if args.session_effort and not (args.cont or args.resume is not None or args.resume_exact is not None):
         probe = session.new_config(cwd, interactive=False,
                                    overrides={k: v for k, v in overrides.items() if k != "reasoning_effort"})
         offered = session.model_efforts(probe)

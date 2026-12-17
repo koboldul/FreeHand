@@ -22,7 +22,7 @@ import tempfile
 import threading
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 TIMEOUT_S = 30
 # Left out of snapshots: a file larger than this (data, media, archives: rarely what a turn edits, and copying them
@@ -89,9 +89,12 @@ def ignores_case(folder: Path) -> bool:
 
 
 class Snapshots:
-    def __init__(self, session_dir: Path, workdir: Path) -> None:
+    def __init__(self, session_dir: Path, workdir: Path, *,
+                 session_guard: Callable[[], None] | None = None) -> None:
         own = session_dir / "snapshots.git"          # a session from before the shared store keeps its own
         self.git_dir = own if (own / "HEAD").exists() else store_for(workdir)
+        self._session_owned_store = self.git_dir == own
+        self._session_guard = session_guard
         self.index = session_dir / "snapshots.json"
         self.workdir = workdir
         self.disabled: str | None = None
@@ -118,6 +121,8 @@ class Snapshots:
         """One git at a time in the repository: across threads (the lock) and across processes (a file lock, as the
         terminal and the browser may work in the same folder at once)."""
         with self.lock:
+            if self._session_guard is not None:
+                self._session_guard()
             if self._held:
                 self._held += 1
                 try:
@@ -125,7 +130,7 @@ class Snapshots:
                 finally:
                     self._held -= 1
                 return
-            self.git_dir.mkdir(parents=True, exist_ok=True)
+            self.git_dir.mkdir(parents=self._session_guard is None or not self._session_owned_store, exist_ok=True)
             with open(self.git_dir / "freehand.lock", "a+") as f:
                 flocked = False
                 try:

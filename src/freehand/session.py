@@ -22,7 +22,7 @@ except ImportError:
     fcntl = None  # type: ignore[assignment]
 
 from freehand import modelmetadata
-from freehand.runtime import auth, imagefiles, providers
+from freehand.runtime import auth, compaction, imagefiles, providers
 from freehand.runtime.agent import DEFAULT_CONFIG, base_model
 
 PROMPT = Path(__file__).resolve().parent / "prompt.md"
@@ -151,6 +151,72 @@ def sessions_dir() -> Path:
     return auth.home() / "sessions"
 
 
+SESSION_ID = re.compile(r"[0-9]{8}-[0-9]{6}-[0-9a-f]{6}\Z")
+
+
+def effective_home() -> Path:
+    return Path(os.environ.get("FREEHAND_HOME") or (Path.home() / ".freehand")).absolute()
+
+
+def _has_symlink(path: Path) -> bool:
+    return any(part.is_symlink() for part in (path, *path.parents))
+
+
+def exact(sid: str, cwd: Path | None = None, *, validate_history: bool = True) -> tuple[Path, Path] | None:
+    """Validate a complete on-disk identity without creating or changing a session."""
+    if not isinstance(sid, str) or not SESSION_ID.fullmatch(sid):
+        return None
+    home = effective_home()
+    root = home / "sessions"
+    directory = root / sid
+    info_path, config_path = directory / "session.json", directory / "config.json"
+    prompt, transcript = directory / "prompt.md", directory / "transcript.json"
+    state = directory / ".state"
+    meta = state / "meta.json"
+    protected = (info_path, config_path, prompt, transcript, state, meta, state / "transcript.last_good.json",
+                 directory / "log", directory / "log" / "journal.jsonl")
+    try:
+        if _has_symlink(directory) or any(path.is_symlink() for path in protected):
+            return None
+        if (not directory.is_dir() or not prompt.is_file()
+                or directory.resolve(strict=True).parent != root.resolve(strict=True)):
+            return None
+        info = json.loads(info_path.read_text(encoding="utf-8"))
+        config = json.loads(config_path.read_text(encoding="utf-8"))
+        if not isinstance(info, dict) or not isinstance(config, dict) or info.get("id") != sid:
+            return None
+        compaction.validate(config.get("compaction"))
+        if ("progress_updates" in config and type(config["progress_updates"]) is not bool
+                or config.get("provider", providers.RESPONSES) not in providers.PROVIDERS):
+            return None
+        if validate_history:
+            if meta.exists() != transcript.exists():
+                return None
+            prompt.read_text(encoding="utf-8")
+            if meta.exists():
+                saved_meta = json.loads(meta.read_text(encoding="utf-8"))
+                saved_transcript = json.loads(transcript.read_text(encoding="utf-8"))
+                if (not isinstance(saved_meta, dict) or not saved_meta or not isinstance(saved_transcript, dict)
+                        or not isinstance(saved_transcript.get("items"), list)
+                        or not all(isinstance(item, dict) for item in saved_transcript["items"])):
+                    return None
+        recorded, configured = info.get("cwd"), config.get("workdir")
+        if not isinstance(recorded, str) or not isinstance(configured, str):
+            return None
+        if not Path(recorded).is_absolute() or not Path(configured).is_absolute():
+            return None
+        if _has_symlink(Path(recorded)) or _has_symlink(Path(configured)):
+            return None
+        workdir = Path(configured).resolve(strict=True)
+        if not workdir.is_dir() or Path(recorded).resolve(strict=True) != workdir:
+            return None
+        if cwd is not None and cwd.resolve(strict=True) != workdir:
+            return None
+        return directory.resolve(strict=True), workdir
+    except (OSError, RuntimeError, TypeError, ValueError):
+        return None
+
+
 class SettingsError(ValueError):
     """config.json is there but cannot be used; the message says where and why."""
 
@@ -232,8 +298,9 @@ def _settings_lock() -> Iterator[None]:
                 fcntl.flock(f, fcntl.LOCK_UN)
 
 
-def _atomic_write_json(path: Path, data: Any) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
+def _atomic_write_json(path: Path, data: Any, *, create_parent: bool = True) -> None:
+    if create_parent:
+        path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(f".{path.name}.{os.getpid()}.{uuid.uuid4().hex[:6]}.tmp")
     tmp.write_text(json.dumps(data, indent=1, ensure_ascii=False) + "\n", encoding="utf-8")
     os.replace(tmp, path)
